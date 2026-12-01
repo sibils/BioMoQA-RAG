@@ -102,6 +102,10 @@ class ContextConfig(BaseModel):
     max_abstract_length: int = 800
     llm_abstract_length: int = 600   # window the language model gets from a long document
     llm_whole_upto: int = 2500       # documents up to this length are given whole
+    # Batch jobs (scripts, not the page) read more of each document: they are not waiting
+    # on a person and run behind people's requests on the shared server.
+    llm_batch_whole_upto: int = 25000  # a batch job gets documents up to this length whole
+    llm_batch_max_chars: int = 60000   # ... within this many characters for all its documents
     truncate_abstracts: bool = True
 
 

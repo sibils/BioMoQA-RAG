@@ -183,6 +183,20 @@ def test_short_documents_are_given_whole_and_long_ones_a_window():
     assert len(out[0]) >= 1500 and len(out[1]) <= p.config.llm_abstract_length
 
 
+def test_a_batch_job_reads_whole_documents_within_its_budget():
+    p = pipe()
+    treatment = "Filler text here. " * 300 + "Folsomia candida body length 2 mm. " + "More. " * 50   # ~5,700
+    page = p._passages(Q, [d(1, abstract=treatment)])
+    batch = p._passages(Q, [d(1, abstract=treatment)], batch=True)
+    assert len(page[0]) <= p.config.llm_abstract_length and len(batch[0]) > 5000
+    many = p._passages(Q, [d(i, abstract=treatment) for i in range(20)], batch=True)
+    assert sum(len(x) for x in many) <= p.config.llm_batch_max_chars
+    assert all(len(x) >= p.config.llm_abstract_length for x in many)
+    # and the model reads what the answer reports it read
+    answers, _ = p._read(Q, [d(1, abstract=treatment)], "generative", [], batch=True)
+    assert answers[0]["docs"][0]["passage"] == batch[0]
+
+
 def test_langgraph_sandbox_searches_and_reads_like_the_service():
     from biomoqa_rag import pipeline_langgraph as L
     sandbox = object.__new__(L.LangGraphRAGPipeline)   # no graph: langgraph is optional

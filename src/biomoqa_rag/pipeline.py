@@ -120,6 +120,8 @@ class RAGConfig:
     max_abstract_length: int = 800    # BioBERT (the extractive reader reads up to 8,000 characters whole)
     llm_abstract_length: int = 600    # window the language model gets from a long document
     llm_whole_upto: int = 2500        # documents up to this length are given whole
+    llm_batch_whole_upto: int = 25000  # batch jobs: documents up to this length whole,
+    llm_batch_max_chars: int = 60000   # within this budget for all the documents
     truncate_abstracts: bool = True
 
     # Extractive QA (lazy-loaded on first use)
@@ -511,7 +513,8 @@ class RAGPipeline:
             return True
         return False
 
-    def _answers_from_generation(self, question: str, raw_text: str, documents: List, mode: str):
+    def _answers_from_generation(self, question: str, raw_text: str, documents: List, mode: str,
+                                 passages: Optional[List[str]] = None):
         """Build answers list from a vLLM-generated text string."""
         import re
         # Strip complete <think>...</think> blocks (Qwen3 chain-of-thought)
@@ -528,7 +531,8 @@ class RAGPipeline:
         clean_text = _MARKER_RUN.sub("", text).strip()
         if self._is_garbage(clean_text):
             return []
-        passages = self._passages(question, documents)
+        if passages is None:
+            passages = self._passages(question, documents)
         # Every document cited, in [N] or [N, M], is surfaced; none cited, the top one.
         cited_indices = sorted(set(
             int(n) for marker in re.findall(_MARKER, text) for n in re.findall(r"\d+", marker)
@@ -637,7 +641,8 @@ class RAGPipeline:
             return self._extractive_answers(question, documents, extractive_limit), "extractive"
         t0 = time.perf_counter()
         try:
-            raw_text = self._generate(self._build_messages(question, documents), batch=batch)
+            passages = self._passages(question, documents, batch=batch)
+            raw_text = self._generate(self._build_messages(question, documents, passages), batch=batch)
         except LLMUnavailable as e:
             if batch:
                 # A batch job gets the generated answer or an error, never BioBERT's span in
@@ -651,7 +656,8 @@ class RAGPipeline:
         if debug_info is not None:
             debug_info['raw_generated_text'] = str(raw_text)
             debug_info['generation_time'] = round(time.perf_counter() - t0, 3)
-        return self._answers_from_generation(question, raw_text, documents, "generative"), "generative"
+        return (self._answers_from_generation(question, raw_text, documents, "generative", passages=passages),
+                "generative")
 
     # ------------------------------------------------------------------
     # Entry points
@@ -986,18 +992,29 @@ class RAGPipeline:
         """Anchored passage selection, shared with the extractive reader (passage.best_passage)."""
         return best_passage(text, question, window)
 
-    def _passages(self, question: str, documents: List) -> List[str]:
+    def _passages(self, question: str, documents: List, batch: bool = False) -> List[str]:
         """The passage of each document the language model is given, cleaned.
 
         A document of up to llm_whole_upto characters is given whole: cutting abstracts
         removed the answer text for 5 of the 258 test questions. A longer one (a PMC full
         text, a long treatment) gives its best llm_abstract_length window.
+
+        A batch job reads more: each document whole up to its share of llm_batch_max_chars
+        (at most llm_batch_whole_upto, never less than the page's window), and a longer one
+        its best window of that size. On the 59 Kybele D10.3 habitat treatments
+        the 600-character window gave the 27B the habitat 42 times, whole treatments 49
+        (+9/-2); the window held the gold body size in 15 of 60 treatments.
         """
+        whole_upto, window = self.config.llm_whole_upto, self.config.llm_abstract_length
+        if batch and documents:
+            share = self.config.llm_batch_max_chars // len(documents)
+            whole_upto = min(self.config.llm_batch_whole_upto, max(share, self.config.llm_abstract_length))
+            window = whole_upto
         out = []
         for doc in documents:
             text = doc.full_text or doc.abstract or ''
-            if len(text) > self.config.llm_whole_upto:
-                text = self._best_passage(text, question, self.config.llm_abstract_length)
+            if len(text) > whole_upto:
+                text = self._best_passage(text, question, window)
             out.append(self._clean_for_llm(text))
         return out
 
@@ -1030,7 +1047,8 @@ class RAGPipeline:
             comp = self.remote.chat(messages, seed=1, **kwargs)
         return GeneratedText(ANSWER_PREFIX + comp.text.strip(), mean_token_probability(comp.logprobs))
 
-    def _build_messages(self, question: str, documents: List) -> List[dict]:
+    def _build_messages(self, question: str, documents: List,
+                        passages: Optional[List[str]] = None) -> List[dict]:
         """Build chat messages for the LLM from question and retrieved documents.
 
         Returns a list of message dicts (system + user) for use with llm.chat().
@@ -1046,7 +1064,8 @@ class RAGPipeline:
         disabling chain-of-thought reasoning at the tokenizer/template level.
         This works regardless of vLLM version, unlike chat_template_kwargs.
         """
-        passages = self._passages(question, documents)
+        if passages is None:
+            passages = self._passages(question, documents)
         context_parts = []
         for i, doc in enumerate(documents):
             title = self._clean_for_llm(doc.title or '')

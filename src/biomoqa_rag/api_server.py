@@ -347,6 +347,8 @@ def get_pipeline():
             max_abstract_length=config.context.max_abstract_length,
             llm_abstract_length=config.context.llm_abstract_length,
             llm_whole_upto=config.context.llm_whole_upto,
+            llm_batch_whole_upto=config.context.llm_batch_whole_upto,
+            llm_batch_max_chars=config.context.llm_batch_max_chars,
             truncate_abstracts=config.context.truncate_abstracts,
             qa_device=config.extraction.device,
             qa_model=config.extraction.model,
